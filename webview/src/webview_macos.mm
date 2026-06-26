@@ -36,6 +36,8 @@ struct MacWindowState {
   id move_observer;
   NSMenu* menu = nil;  // per-window menu (nil = no custom menu)
   LaufeyUIDelegate* ui_delegate;
+  bool buttons_observed = false;  // KVO on the traffic-light button frames added
+  NSView* observed_container = nil;  // titlebar container we KVO for height resets
 };
 
 class WKWebViewBackend : public LaufeyBackend {
@@ -410,18 +412,105 @@ class MacSchemeExchange : public SchemeExchangeBase {
 
 @end
 
+// Traffic-light inset: nudge the native window buttons in from the window
+// corner so they sit inside an inset / floating sidebar. Both the titlebar
+// view AND its container are grown downward from the window top, otherwise the
+// buttons drop visually but their hit-test region stays up top and clicks miss.
+// AppKit re-lays the buttons out on resize, so the window delegate re-applies.
+static const CGFloat kLaufeyTrafficLightInsetX = 20.0;  // from the left edge
+static const CGFloat kLaufeyTrafficLightInsetY = 19.0;  // button top from top
+
+static void LaufeyLayoutTrafficLights(NSWindow* window) {
+  NSButton* close = [window standardWindowButton:NSWindowCloseButton];
+  NSButton* miniaturize =
+      [window standardWindowButton:NSWindowMiniaturizeButton];
+  NSButton* zoom = [window standardWindowButton:NSWindowZoomButton];
+  if (!close || !miniaturize || !zoom) return;
+  NSView* titlebar = close.superview;      // NSTitlebarView (hit-tests buttons)
+  NSView* container = titlebar.superview;  // NSTitlebarContainerView
+  if (!titlebar || !container) return;
+  CGFloat buttonH = NSHeight(close.frame);
+  CGFloat barH = kLaufeyTrafficLightInsetY + buttonH + 6.0;
+  CGFloat windowH = NSHeight(window.frame);
+  [container setFrame:NSMakeRect(NSMinX(container.frame), windowH - barH,
+                                 NSWidth(container.frame), barH)];
+  [titlebar setFrame:NSMakeRect(0, 0, NSWidth(titlebar.frame), barH)];
+  CGFloat buttonY = barH - buttonH - kLaufeyTrafficLightInsetY;
+  CGFloat spacing = NSMinX(miniaturize.frame) - NSMinX(close.frame);
+  if (spacing <= 0) spacing = 20.0;
+  NSButton* buttons[3] = {close, miniaturize, zoom};
+  for (int i = 0; i < 3; i++) {
+    [buttons[i]
+        setFrameOrigin:NSMakePoint(kLaufeyTrafficLightInsetX + spacing * i,
+                                   buttonY)];
+  }
+}
+
 @interface LaufeyWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, assign) uint32_t windowId;
+@property(nonatomic, assign) BOOL insetTrafficLights;
+// Set while we reposition the buttons, so the frame KVO ignores our own changes.
+@property(nonatomic, assign) BOOL repositioningTrafficLights;
 @end
 
 @implementation LaufeyWindowDelegate
 
 - (BOOL)windowShouldClose:(NSWindow*)sender {
+  // Don't close natively — hand the request to the embedder, which may hide the
+  // window to keep its state rather than destroy it. The app quits via ⌘Q.
   RuntimeLoader::GetInstance()->DispatchCloseRequestedEvent(self.windowId);
   return NO;
 }
 
+- (void)windowDidResize:(NSNotification*)notification {
+  // The inset depends on window height (container is pinned to the top), and a
+  // resize doesn't move the buttons within the titlebar, so the frame KVO below
+  // won't fire — re-apply here.
+  if (self.insetTrafficLights)
+    LaufeyLayoutTrafficLights((NSWindow*)notification.object);
+}
+
+- (void)observeValueForKeyPath:(NSString*)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary*)change
+                       context:(void*)context {
+  // AppKit re-lays the traffic lights back to their default corner on startup,
+  // focus, fullscreen exit, and theme changes — by calling setFrame on each
+  // button. Observing that frame lets us snap them back synchronously, INSIDE
+  // AppKit's own setFrame call, before the screen flushes — so there's no
+  // visible jump/flash (unlike a notification-driven re-apply, which lands a
+  // frame later). The re-entrancy guard ignores the setFrames we make ourselves.
+  if (![keyPath isEqualToString:@"frame"]) return;
+  if (!self.insetTrafficLights || self.repositioningTrafficLights) return;
+  NSWindow* window = [(NSView*)object window];
+  if (!window) return;
+  self.repositioningTrafficLights = YES;
+  LaufeyLayoutTrafficLights(window);
+  self.repositioningTrafficLights = NO;
+}
+
 @end
+
+// Solid window background matching the app's page background, picked from the
+// system appearance. The window opens opaque with this color so loading shows a
+// solid panel (no transparent/white flash) until the web content paints over
+// it — far simpler than the old transparent-until-paint + button-reveal dance.
+static NSColor* LaufeyAppBackgroundColor(NSWindow* window) {
+  NSAppearanceName name = [window.effectiveAppearance
+      bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+      ]];
+  BOOL dark = [name isEqualToString:NSAppearanceNameDarkAqua];
+  if (dark)
+    return [NSColor colorWithSRGBRed:0x18 / 255.0
+                               green:0x18 / 255.0
+                                blue:0x1b / 255.0
+                               alpha:1.0];
+  return [NSColor colorWithSRGBRed:0xf6 / 255.0
+                             green:0xf6 / 255.0
+                              blue:0xf7 / 255.0
+                             alpha:1.0];
+}
 
 namespace {
 
@@ -489,6 +578,17 @@ WKWebViewBackend::~WKWebViewBackend() {
       if (state.move_observer)
         [[NSNotificationCenter defaultCenter]
             removeObserver:state.move_observer];
+      if (state.buttons_observed && state.window && state.window_delegate) {
+        for (NSWindowButton btn :
+             {NSWindowCloseButton, NSWindowMiniaturizeButton,
+              NSWindowZoomButton})
+          [[state.window standardWindowButton:btn]
+              removeObserver:state.window_delegate
+                  forKeyPath:@"frame"];
+        if (state.observed_container)
+          [state.observed_container removeObserver:state.window_delegate
+                                        forKeyPath:@"frame"];
+      }
       if (state.webview)
         [state.webview.configuration.userContentController
             removeScriptMessageHandlerForName:@"laufey"];
@@ -520,6 +620,16 @@ void WKWebViewBackend::RemoveWindowState(uint32_t window_id) {
           removeObserver:state.resize_observer];
     if (state.move_observer)
       [[NSNotificationCenter defaultCenter] removeObserver:state.move_observer];
+    if (state.buttons_observed && state.window && state.window_delegate) {
+      for (NSWindowButton btn :
+           {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton})
+        [[state.window standardWindowButton:btn]
+            removeObserver:state.window_delegate
+                forKeyPath:@"frame"];
+      if (state.observed_container)
+        [state.observed_container removeObserver:state.window_delegate
+                                      forKeyPath:@"frame"];
+    }
     if (state.webview)
       [state.webview.configuration.userContentController
           removeScriptMessageHandlerForName:@"laufey"];
@@ -708,6 +818,14 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
 
       bool frameless = (flags & LAUFEY_WINDOW_FLAG_FRAMELESS) != 0;
       bool no_activate = (flags & LAUFEY_WINDOW_FLAG_NO_ACTIVATE) != 0;
+      // This fork backs the diff-viewer app, whose main window wants a
+      // transparent titlebar. Force it on for every normal window so the Deno
+      // "initial" window that the first `new BrowserWindow` adopts — which drops
+      // its creation flags — still gets it. That removes the need for the
+      // throwaway-window workaround on the embedder side.
+      bool transparent_titlebar =
+          ((flags & LAUFEY_WINDOW_FLAG_TRANSPARENT_TITLEBAR) != 0) ||
+          (!frameless && !no_activate);
 
       NSRect frame = NSMakeRect(0, 0, width, height);
       NSWindowStyleMask style = NSWindowStyleMaskClosable |
@@ -716,6 +834,8 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
       if (frameless) {
         // Drop the title bar and standard chrome; borderless content area.
         style = NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable;
+      } else if (transparent_titlebar) {
+        style |= NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView;
       } else {
         style |= NSWindowStyleMaskTitled;
       }
@@ -748,9 +868,44 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
       }
       [window center];
 
+      if (transparent_titlebar && !frameless) {
+        window.titlebarAppearsTransparent = YES;
+        window.titleVisibility = NSWindowTitleHidden;
+        // Open opaque with a solid background matching the app's page color, so
+        // loading shows a solid panel (no white/transparent flash) until the web
+        // content paints over it.
+        window.opaque = YES;
+        window.backgroundColor = LaufeyAppBackgroundColor(window);
+      }
+
       LaufeyWindowDelegate* delegate = [[LaufeyWindowDelegate alloc] init];
       delegate.windowId = window_id;
       [window setDelegate:delegate];
+
+      NSView* observedContainer = nil;
+      if (transparent_titlebar && !frameless) {
+        delegate.insetTrafficLights = YES;
+        LaufeyLayoutTrafficLights(window);
+        // Observe each button's frame AND the titlebar container's frame so
+        // AppKit's resets are corrected synchronously (see the delegate's
+        // observeValueForKeyPath:); removed in RemoveWindowState. The container
+        // covers theme changes, which reset its height (moving the buttons
+        // vertically) without touching the buttons' own frames.
+        for (NSWindowButton btn :
+             {NSWindowCloseButton, NSWindowMiniaturizeButton,
+              NSWindowZoomButton}) {
+          [[window standardWindowButton:btn] addObserver:delegate
+                                              forKeyPath:@"frame"
+                                                 options:0
+                                                 context:nullptr];
+        }
+        observedContainer =
+            [window standardWindowButton:NSWindowCloseButton].superview.superview;
+        [observedContainer addObserver:delegate
+                            forKeyPath:@"frame"
+                               options:0
+                               context:nullptr];
+      }
 
       LaufeyScriptMessageHandler* handler =
           [[LaufeyScriptMessageHandler alloc] init];
@@ -786,11 +941,16 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
 
       WKWebView* webview = [[WKWebView alloc] initWithFrame:frame
                                               configuration:config];
+      // Don't draw the webview's default white background, so the window's solid
+      // backgroundColor shows through until the page's own background paints (no
+      // white flash on load).
+      [webview setValue:@NO forKey:@"drawsBackground"];
       if ([webview respondsToSelector:@selector(setInspectable:)]) {
         [webview setInspectable:YES];
       }
       LaufeyUIDelegate* uiDelegate = [[LaufeyUIDelegate alloc] init];
       webview.UIDelegate = uiDelegate;
+
       [window setContentView:webview];
 
       RegisterNSWindow(window, window_id);
@@ -853,6 +1013,8 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
       state.message_handler = handler;
       state.window_delegate = delegate;
       state.ui_delegate = uiDelegate;
+      state.buttons_observed = (transparent_titlebar && !frameless);
+      state.observed_container = observedContainer;
       state.focus_observer = focus_obs;
       state.blur_observer = blur_obs;
       state.resize_observer = resize_obs;
@@ -863,12 +1025,23 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
         windows_[window_id] = state;
       }
 
+      // Restore the saved frame (auto-persisting future moves/resizes) as the
+      // last step before showing, so it opens in place with no center-then-snap.
+      // Gated on transparent_titlebar so the 1x1 throwaway can't clobber it.
+      if (transparent_titlebar && !frameless) {
+        [window setFrameAutosaveName:@"laufey.main"];
+        [window setFrameUsingName:@"laufey.main"];
+      }
       if (no_activate) {
         // Show without activating the app / stealing focus.
         [window orderFrontRegardless];
       } else {
         [window makeKeyAndOrderFront:nil];
       }
+
+      // Showing the window triggers AppKit's own traffic-light layout, which
+      // clobbers the inset applied above; the windowDidUpdate delegate hook
+      // re-applies it after each of AppKit's passes, so no timer is needed here.
     }
   });
 }
@@ -1174,11 +1347,20 @@ bool WKWebViewBackend::IsVisible(uint32_t window_id) {
 void WKWebViewBackend::Show(uint32_t window_id) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      std::lock_guard<std::mutex> lock(windows_mutex_);
-      auto* state = GetWindow(window_id);
-      if (state) {
-        [state->window makeKeyAndOrderFront:nil];
+      NSWindow* window = nil;
+      {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        auto* state = GetWindow(window_id);
+        if (state) window = state->window;
       }
+      if (!window) return;
+      // Call these OUTSIDE the lock: makeKeyAndOrderFront fires
+      // NSWindowDidBecomeKeyNotification synchronously, and its observer (set in
+      // CreateWindowEx) locks windows_mutex_ — holding it here self-deadlocks.
+      // A minimized window needs deminiaturize; makeKeyAndOrderFront alone leaves
+      // it in the dock (so dock-icon reopen couldn't restore it).
+      if ([window isMiniaturized]) [window deminiaturize:nil];
+      [window makeKeyAndOrderFront:nil];
     }
   });
 }
@@ -1186,11 +1368,15 @@ void WKWebViewBackend::Show(uint32_t window_id) {
 void WKWebViewBackend::Hide(uint32_t window_id) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      std::lock_guard<std::mutex> lock(windows_mutex_);
-      auto* state = GetWindow(window_id);
-      if (state) {
-        [state->window orderOut:nil];
+      NSWindow* window = nil;
+      {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        auto* state = GetWindow(window_id);
+        if (state) window = state->window;
       }
+      // orderOut outside the lock: it can make another window key, firing the
+      // did-become-key observer that locks windows_mutex_ (see Show()).
+      if (window) [window orderOut:nil];
     }
   });
 }
@@ -1198,12 +1384,16 @@ void WKWebViewBackend::Hide(uint32_t window_id) {
 void WKWebViewBackend::Focus(uint32_t window_id) {
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      std::lock_guard<std::mutex> lock(windows_mutex_);
-      auto* state = GetWindow(window_id);
-      if (state) {
-        [NSApp activateIgnoringOtherApps:YES];
-        [state->window makeKeyAndOrderFront:nil];
+      NSWindow* window = nil;
+      {
+        std::lock_guard<std::mutex> lock(windows_mutex_);
+        auto* state = GetWindow(window_id);
+        if (state) window = state->window;
       }
+      if (!window) return;
+      // makeKeyAndOrderFront outside the lock — see Show() for why.
+      [NSApp activateIgnoringOtherApps:YES];
+      [window makeKeyAndOrderFront:nil];
     }
   });
 }
