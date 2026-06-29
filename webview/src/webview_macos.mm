@@ -899,6 +899,10 @@ void WKWebViewBackend::CreateWindowEx(uint32_t window_id, int width, int height,
                                              styleMask:style
                                                backing:NSBackingStoreBuffered
                                                  defer:NO];
+        // Floor the resizable window so the multi-panel layout (two side panels
+        // plus a center column) can't be crushed below usability. Content size,
+        // so it's independent of the titlebar height.
+        [window setContentMinSize:NSMakeSize(1000, 480)];
       }
       [window center];
 
