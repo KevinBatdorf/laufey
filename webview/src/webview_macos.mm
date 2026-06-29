@@ -451,6 +451,9 @@ static void LaufeyLayoutTrafficLights(NSWindow* window) {
 @property(nonatomic, assign) BOOL insetTrafficLights;
 // Set while we reposition the buttons, so the frame KVO ignores our own changes.
 @property(nonatomic, assign) BOOL repositioningTrafficLights;
+// Set across a fullscreen enter/exit transition, so neither the frame KVO nor
+// windowDidResize re-applies the inset mid-transition (see fullScreen methods).
+@property(nonatomic, assign) BOOL inFullScreenTransition;
 @end
 
 @implementation LaufeyWindowDelegate
@@ -466,6 +469,36 @@ static void LaufeyLayoutTrafficLights(NSWindow* window) {
   // The inset depends on window height (container is pinned to the top), and a
   // resize doesn't move the buttons within the titlebar, so the frame KVO below
   // won't fire — re-apply here.
+  NSWindow* window = (NSWindow*)notification.object;
+  if (self.insetTrafficLights && ![self skipTrafficLightLayout:window])
+    LaufeyLayoutTrafficLights(window);
+}
+
+// Fullscreen has no traffic lights to inset (AppKit hides them), and forcing
+// the titlebar-container frame *during* the transition sends AppKit's
+// _syncToolbarPosition into unbounded recursion → stack overflow (SIGSEGV). So
+// skip the inset both while a transition is in flight and once fullscreen.
+- (BOOL)skipTrafficLightLayout:(NSWindow*)window {
+  if (self.inFullScreenTransition) return YES;
+  return (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification*)notification {
+  self.inFullScreenTransition = YES;
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)notification {
+  self.inFullScreenTransition = NO;
+}
+
+- (void)windowWillExitFullScreen:(NSNotification*)notification {
+  self.inFullScreenTransition = YES;
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+  self.inFullScreenTransition = NO;
+  // AppKit reset the buttons to the corner on the way out; re-apply once now
+  // that geometry has settled (the KVO was suppressed during the transition).
   if (self.insetTrafficLights)
     LaufeyLayoutTrafficLights((NSWindow*)notification.object);
 }
@@ -484,6 +517,7 @@ static void LaufeyLayoutTrafficLights(NSWindow* window) {
   if (!self.insetTrafficLights || self.repositioningTrafficLights) return;
   NSWindow* window = [(NSView*)object window];
   if (!window) return;
+  if ([self skipTrafficLightLayout:window]) return;
   self.repositioningTrafficLights = YES;
   LaufeyLayoutTrafficLights(window);
   self.repositioningTrafficLights = NO;
